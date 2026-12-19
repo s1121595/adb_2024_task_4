@@ -35,12 +35,16 @@ public class Writer extends Transaction  {
 	 */
 	final int[] ids_to_update;
 	/** Indicates whether the results of this transaction should be visible already. Is only used for checking by the reader.*/
-	final public AtomicBoolean comitted = new AtomicBoolean(false); 
+	final public AtomicBoolean comitted = new AtomicBoolean(false);
 	final LockingTable table;
 	final ArrayList<double[]> beforeImages= new ArrayList<double[]>();
-	
+	/** Task 2: value written to ids_to_update[i] by the latest attempt. After the commit these are the committed values (used by the tests). */
+	final double[] writtenValues;
+	/** Task 2: position of this writer's commit in the global commit order, -1 = not committed (yet). */
+	volatile long commitSeq = -1;
+
 	/**
-	 * 
+	 *
 	 * @param id - some unique id
 	 * @param t  - which table to we write to?
 	 */
@@ -48,15 +52,24 @@ public class Writer extends Transaction  {
 		this.task  = id;
 		this.table = t;
 		this.ids_to_update = new int[LockingTable.numQueriesPerTask];
+		this.writtenValues = new double[this.ids_to_update.length];
 		getTuplesForUpdate();
 	}
-	
+
+	/** Task 2 (tests): writer with explicitly given tuple ids (no duplicates!), e.g., to build a deterministic deadlock situation. */
+	public Writer(int id, LockingTable t, int[] ids){
+		this.task  = id;
+		this.table = t;
+		this.ids_to_update = ids.clone();
+		this.writtenValues = new double[this.ids_to_update.length];
+	}
+
 	/**
-	 * (1) The id's must not be ordered. 
+	 * (1) The id's must not be ordered.
 	 * (2) The id's must not contain duplicates. Otherwise, we will lock the table multiple times.
 	 */
 	private void getTuplesForUpdate() {
-		for(int q=0;q<ids_to_update.length;q++) { 
+		for(int q=0;q<ids_to_update.length;q++) {
 			int id;
 			while(contains((id = table.rand.nextInt(table.numTuples)),this.ids_to_update));
 			ids_to_update[q] = id;
@@ -72,8 +85,80 @@ public class Writer extends Transaction  {
 		return false;
 	}
 
+	/**
+	 * Task 2: row-lock based levels with a deadlock avoidance strategy. All other cases behave like the starter code.
+	 */
+	private void runWithDeadlockAvoidance() {
+		boolean firstAttempt = true;
+		while(!Thread.currentThread().isInterrupted()) {
+			/* Timestamp policy: a restarted writer KEEPS its timestamp (both variants).
+			 * - It never changes the relative order of two live transactions, so "who wounds whom" stays a fixed total order => no livelock.
+			 * - A fresh timestamp for FAVOR_YOUNG was tried: the restarted writer is then the youngest, wounds the other one, which restarts
+			 *   even younger, ... (Task2Test "Test 0b": 0 of 3 runs finish, ~800 aborts for two 20 ms transactions).
+			 * - FAVOR_OLD: a restarted writer only gets older relative to later arrivals, so it eventually is the oldest => no starvation.
+			 * - FAVOR_YOUNG: the oldest writer has the lowest priority and may starve while younger transactions (e.g., back-to-back
+			 *   reader executions) keep arriving. This is inherent to the variant (see Task2Test "Test 3" and Task 3 of the assignment). */
+			if(firstAttempt || !LockingTable.keepTimestampOnRestart) {
+				this.timestamp = table.nextTimestamp();
+			}
+			firstAttempt = false;
+			begin_of_transaction();
+			if(attemptUpdateTS()) {
+				break;//committed
+			}
+			this.restarts++;
+			int backoff = LockingTable.restartBackoffMaxMs;
+			if(backoff > 0) {
+				try {
+					Thread.sleep(java.util.concurrent.ThreadLocalRandom.current().nextInt(backoff+1));
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		}
+		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet()+" (restarts: "+restarts+")");
+	}
+
+	/**
+	 * One attempt: growing phase (lock + update tuple by tuple), commit point, then release all locks (strict 2PL).
+	 * @return true if committed, false if the attempt was aborted (rollback() is already done then)
+	 */
+	private boolean attemptUpdateTS() {
+		for(int i=0;i<ids_to_update.length;i++) {
+			final int tid = ids_to_update[i];
+			if(!table.getWriteLockTS(tid, this) || abortRequested()) {
+				rollback();//lock may or may not have been granted; it is registered in myWriteLocks if it was
+				return false;
+			}
+			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
+			beforeImages.add(table.update(tid, task, new_value));//before image index == lock index
+			writtenValues[i] = new_value;
+		}
+		if(!tryEnterCommit()) {//compare-and-set: either we commit now or an abort was requested. Never both.
+			rollback();
+			return false;
+		}
+		// ---- commit point: from here on nobody can abort us ----
+		commitSeq = table.commitCounter.incrementAndGet();//still holding all locks => same order as the serialisation order
+		comitted.set(true);	// Needs to done before the locks are released
+		for(int tid : myWriteLocks) {
+			table.releaseWriteLockTS(tid);
+		}
+		return true;
+	}
+
+	@Override
+	public boolean begin_of_transaction() {
+		beforeImages.clear();
+		return super.begin_of_transaction();
+	}
+
 	@Override
 	public void run() {
+		if(table.strategy != LockingTable.NONE && (table.isolationLevel == LockingTable.REPEATABLE_READ || table.isolationLevel == LockingTable.READ_COMMITED)) {
+			runWithDeadlockAvoidance();
+			return;
+		}
 		if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
 			table.getTableLock();		// (1) Exclusively lock the table
 			update();					// (2) Do the work
@@ -90,7 +175,7 @@ public class Writer extends Transaction  {
 			System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
 			return;
 		}
-		
+
 		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet());
 	}
 
@@ -117,9 +202,9 @@ public class Writer extends Transaction  {
 			table.releaseWriteLock(tid);
 		}
 	}
-	
+
 	/**
-	 * Called if table.isolationLevel == LockingTable.USE_TABLE_LOCKS (after getting the table lock), or in case no locks are use at all (table.isolationLevel == LockingTable.READ_UN_COMMITED). 
+	 * Called if table.isolationLevel == LockingTable.USE_TABLE_LOCKS (after getting the table lock), or in case no locks are use at all (table.isolationLevel == LockingTable.READ_UN_COMMITED).
 	 */
 	private void update() {
 		for(int tid : ids_to_update) {
@@ -127,25 +212,36 @@ public class Writer extends Transaction  {
 			table.update(tid,task,new_value);
 		}
 	}
-	
+
 	public String toString() {
 		return "Task "+task +" updating "+ ( (ids_to_update.length < 10 ) ? Arrays.toString(ids_to_update) : "["+ids_to_update[0]+", "+ids_to_update[1]+", "+ids_to_update[2]+", ... ");
 	}
 
+	/**
+	 * Undo the current attempt. Order matters: (1) restore the before images while we still hold the write locks,
+	 * (2) only then give the locks back (clearing the owner mark first, see LockingTable.releaseWriteLockTS()).
+	 * Index i of beforeImages belongs to myWriteLocks[i]. The most recently granted lock may not have an image yet
+	 * (we were wounded before its update), so we restore only what exists but release every lock we hold.
+	 */
 	@Override
 	public boolean rollback() {
-		for(int i=0;i<this.myWriteLocks.size();i++) {
-			//XXX assumes that index i belongs to the same tuple
-			int tid = this.myWriteLocks.get(i);
-			double[] beforeImage = this.beforeImages.get(i);
-			this.table.restoreOldTupleValues(beforeImage, tid);//order is important
-			this.table.releaseWriteLock(tid);
+		for(int i=this.beforeImages.size()-1;i>=0;i--) {
+			this.table.restoreOldTupleValues(this.beforeImages.get(i), this.myWriteLocks.get(i));
 		}
-		if(!this.myReadLocks.isEmpty()) {
-			for(int tid : myReadLocks) {
-				this.table.releaseReadLock(tid);
+		for(int tid : this.myWriteLocks) {
+			if(table.strategy != LockingTable.NONE) {
+				this.table.releaseWriteLockTS(tid);
+			} else {
+				this.table.releaseWriteLock(tid);
 			}
 		}
+		for(int tid : myReadLocks) {
+			this.table.releaseReadLock(tid);
+		}
+		this.beforeImages.clear();
+		this.myWriteLocks.clear();
+		this.myReadLocks.clear();
+		this.isRolledBack.set(true);
 		return true;
 	}
 }
