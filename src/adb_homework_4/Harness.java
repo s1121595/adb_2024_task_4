@@ -16,6 +16,8 @@ import java.util.concurrent.ThreadPoolExecutor;
  *   pool     : size of the thread pool (default = tasks, exactly like LockingTable.run())
  *   stall    : seconds without a newly finished writer before the run is declared stalled
  *   strategy : none (starter code), old / young (Task 2: favour old / young transactions), atomic (Task 3: atomic lock acquisition)
+ *   detect/victim (strategy=detect, Task 4): detect = edge | timeout | periodic (who looks for cycles when), victim = youngest | fewest | requester;
+ *            dtimeout / dperiod: ms for the timeout / periodic mode, protect = restarts after which a transaction is protected (policies fewest, requester)
  *   wait     : Task 3 wait strategy after a failed acquisition: fixed | random | exp (default) | linear;  wbase / wcap: base and cap in ms
  *   keepts   : does a restarted writer keep its timestamp? auto = true (a fresh timestamp livelocks "young", see Task2Test)
  *   tuples   : table size (default 5,000,000), seed: random seed (default 123456)
@@ -44,12 +46,23 @@ public class Harness {
 			}
 		}
 		boolean atomic = LockingTable.strategy == LockingTable.ATOMIC_LOCKS;
+		boolean detect = LockingTable.strategy == LockingTable.DETECT;
+		long cycles = 0, victims = 0, checks = 0;
+		if (table != null) {
+			synchronized (table.graph) {
+				cycles = table.graph.cyclesFound;
+				victims = table.graph.victimsChosen;
+				checks = table.graph.checks;
+			}
+		}
 		int readerAborts = (r == null) ? 0 : r.aborts;
 		System.out.println("RESULT," + status + "," + level + "," + tasks + "," + queries + "," + reader + "," + pool + ","
 				+ String.format("%.0f", writersMs) + "," + String.format("%.0f", totalMs) + "," + finished + "," + execs + ","
 				+ unc + "," + nonrep + "," + LockingTable.STRATEGY_NAMES[LockingTable.strategy] + "," + writerAborts + ","
 				+ maxRestarts + "," + readerAborts + "," + check
-				+ "," + (atomic ? WaitStrategy.NAMES[WaitStrategy.kind] : "-") + "," + String.format("%.0f", sleptMs));
+				+ "," + (atomic ? WaitStrategy.NAMES[WaitStrategy.kind] : "-") + "," + String.format("%.0f", sleptMs)
+				+ "," + (detect ? LockingTable.DETECT_NAMES[LockingTable.detectMode] + "/" + LockingTable.VICTIM_NAMES[LockingTable.victimPolicy] : "-")
+				+ "," + cycles + "," + victims + "," + checks);
 		System.out.flush();
 	}
 
@@ -104,6 +117,11 @@ public class Harness {
 		return "OK";
 	}
 
+	static int indexOf(String[] names, String name) {
+		for (int i = 0; i < names.length; i++) if (names[i].equals(name)) return i;
+		throw new IllegalArgumentException(name + " is not one of " + java.util.Arrays.toString(names));
+	}
+
 	public static void main(String[] args) throws Exception {
 		int level = LockingTable.REPEATABLE_READ, tasks = 10, queries = 100, pool = -1, stallSec = 15;
 		boolean reader = true;
@@ -126,6 +144,11 @@ public class Harness {
 			case "seed": LockingTable.seed = Long.parseLong(kv[1]); break;
 			case "check": checkArg = kv[1]; break;
 			case "wait": waitName = kv[1]; break;
+			case "victim": LockingTable.victimPolicy = indexOf(LockingTable.VICTIM_NAMES, kv[1]); break;
+			case "detect": LockingTable.detectMode = indexOf(LockingTable.DETECT_NAMES, kv[1]); break;
+			case "dtimeout": LockingTable.detectTimeoutMs = Long.parseLong(kv[1]); break;
+			case "dperiod": LockingTable.detectPeriodMs = Long.parseLong(kv[1]); break;
+			case "protect": LockingTable.protectAfterRestarts = Integer.parseInt(kv[1]); break;
 			case "wbase": wbase = Double.parseDouble(kv[1]); break;
 			case "wcap": wcap = Double.parseDouble(kv[1]); break;
 			default: throw new IllegalArgumentException("unknown arg " + a);
@@ -137,7 +160,8 @@ public class Harness {
 		case "old": LockingTable.strategy = LockingTable.WOUND_WAIT_FAVOR_OLD; break;
 		case "young": LockingTable.strategy = LockingTable.WOUND_WAIT_FAVOR_YOUNG; break;
 		case "atomic": LockingTable.strategy = LockingTable.ATOMIC_LOCKS; break;
-		default: throw new IllegalArgumentException("strategy must be none, old, young or atomic");
+		case "detect": LockingTable.strategy = LockingTable.DETECT; break;
+		default: throw new IllegalArgumentException("strategy must be none, old, young, atomic or detect");
 		}
 		WaitStrategy.select(waitName, wbase, wcap);
 		LockingTable.keepTimestampOnRestart = keepts.equals("auto") ? true : Boolean.parseBoolean(keepts);
