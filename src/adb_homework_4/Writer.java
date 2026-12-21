@@ -35,7 +35,7 @@ public class Writer extends Transaction  {
 	 */
 	final int[] ids_to_update;
 	/** Indicates whether the results of this transaction should be visible already. Is only used for checking by the reader.*/
-	final public AtomicBoolean comitted = new AtomicBoolean(false);
+	final public AtomicBoolean comitted = new AtomicBoolean(false); 
 	final LockingTable table;
 	final ArrayList<double[]> beforeImages= new ArrayList<double[]>();
 	/** Task 2: value written to ids_to_update[i] by the latest attempt. After the commit these are the committed values (used by the tests). */
@@ -63,13 +63,13 @@ public class Writer extends Transaction  {
 		this.ids_to_update = ids.clone();
 		this.writtenValues = new double[this.ids_to_update.length];
 	}
-
+	
 	/**
-	 * (1) The id's must not be ordered.
+	 * (1) The id's must not be ordered. 
 	 * (2) The id's must not contain duplicates. Otherwise, we will lock the table multiple times.
 	 */
 	private void getTuplesForUpdate() {
-		for(int q=0;q<ids_to_update.length;q++) {
+		for(int q=0;q<ids_to_update.length;q++) { 
 			int id;
 			while(contains((id = table.rand.nextInt(table.numTuples)),this.ids_to_update));
 			ids_to_update[q] = id;
@@ -147,6 +147,55 @@ public class Writer extends Transaction  {
 		return true;
 	}
 
+	/** Task 3: number of attempts that failed to get ALL locks (= restarts) and the time spent sleeping after them. */
+	volatile long sleptNanos = 0;
+	
+	/**
+	 * Task 3: atomic lock acquisition (atomic growing phase).
+	 * (1) try to get ALL write locks without waiting; (2) if one is missing, release the ones we got (nothing was modified, so no
+	 * rollback / before images needed), sleep according to the wait strategy and try again; (3) with all locks held, update, commit, release.
+	 * We never wait for a lock while holding one => no wait-for cycle can contain a writer => no deadlock, and no transaction is ever aborted
+	 * while it modifies data. The price: a writer needs ALL its tuples free at the same moment, and it may have to retry many times.
+	 */
+	private void runAtomic() {
+		int failed = 0;
+		while(!Thread.currentThread().isInterrupted()) {
+			begin_of_transaction();
+			boolean all = true;
+			for(int tid : ids_to_update) {
+				if(!table.tryGetWriteLock(tid, this)) {
+					all = false;
+					break;
+				}
+			}
+			if(all) {
+				break;//we hold every lock
+			}
+			for(int tid : myWriteLocks) {
+				table.releaseWriteLock(tid);
+			}
+			myWriteLocks.clear();
+			failed++;
+			restarts = failed;
+			long slept = WaitStrategy.sleep(failed);
+			if(slept < 0) {
+				return;//interrupted
+			}
+			sleptNanos += slept;
+		}
+		for(int i=0;i<ids_to_update.length;i++) {
+			double new_value = table.rand.nextDouble()*table.maxValue;//some hopefully different value
+			table.update(ids_to_update[i], task, new_value);
+			writtenValues[i] = new_value;
+		}
+		commitSeq = table.commitCounter.incrementAndGet();
+		comitted.set(true);	// Needs to done before the locks are released
+		for(int tid : myWriteLocks) {
+			table.releaseWriteLock(tid);
+		}
+		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet()+" (failed attempts: "+restarts+")");
+	}
+	
 	@Override
 	public boolean begin_of_transaction() {
 		beforeImages.clear();
@@ -155,8 +204,12 @@ public class Writer extends Transaction  {
 
 	@Override
 	public void run() {
-		if(table.strategy != LockingTable.NONE && (table.isolationLevel == LockingTable.REPEATABLE_READ || table.isolationLevel == LockingTable.READ_COMMITED)) {
+		if(LockingTable.timestampBased() && (table.isolationLevel == LockingTable.REPEATABLE_READ || table.isolationLevel == LockingTable.READ_COMMITED)) {
 			runWithDeadlockAvoidance();
+			return;
+		}
+		if(table.strategy == LockingTable.ATOMIC_LOCKS && (table.isolationLevel == LockingTable.REPEATABLE_READ || table.isolationLevel == LockingTable.READ_COMMITED)) {
+			runAtomic();
 			return;
 		}
 		if(table.isolationLevel == LockingTable.USE_TABLE_LOCKS) {
@@ -175,7 +228,7 @@ public class Writer extends Transaction  {
 			System.err.println("ISOLATION_LEVEL="+table.isolationLevel+" currently not supported.");
 			return;
 		}
-
+		
 		System.out.println("Done task "+task+". I am finisher number "+table.tasksFinished.incrementAndGet());
 	}
 
@@ -202,9 +255,9 @@ public class Writer extends Transaction  {
 			table.releaseWriteLock(tid);
 		}
 	}
-
+	
 	/**
-	 * Called if table.isolationLevel == LockingTable.USE_TABLE_LOCKS (after getting the table lock), or in case no locks are use at all (table.isolationLevel == LockingTable.READ_UN_COMMITED).
+	 * Called if table.isolationLevel == LockingTable.USE_TABLE_LOCKS (after getting the table lock), or in case no locks are use at all (table.isolationLevel == LockingTable.READ_UN_COMMITED). 
 	 */
 	private void update() {
 		for(int tid : ids_to_update) {
@@ -212,7 +265,7 @@ public class Writer extends Transaction  {
 			table.update(tid,task,new_value);
 		}
 	}
-
+	
 	public String toString() {
 		return "Task "+task +" updating "+ ( (ids_to_update.length < 10 ) ? Arrays.toString(ids_to_update) : "["+ids_to_update[0]+", "+ids_to_update[1]+", "+ids_to_update[2]+", ... ");
 	}
@@ -229,7 +282,7 @@ public class Writer extends Transaction  {
 			this.table.restoreOldTupleValues(this.beforeImages.get(i), this.myWriteLocks.get(i));
 		}
 		for(int tid : this.myWriteLocks) {
-			if(table.strategy != LockingTable.NONE) {
+			if(LockingTable.timestampBased()) {
 				this.table.releaseWriteLockTS(tid);
 			} else {
 				this.table.releaseWriteLock(tid);

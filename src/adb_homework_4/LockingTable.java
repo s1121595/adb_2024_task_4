@@ -10,9 +10,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
- *
+ * 
  * @author Martin Schaeler martin.schaeler@kit.edu
- *
+ * 
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
 # in the Software without restriction, including without limitation the rights
@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
- */
+*/
 
 public class LockingTable {
 	/** Number of Writer tasks updating the DB concurrently. */
@@ -52,7 +52,14 @@ public class LockingTable {
 	static final int WOUND_WAIT_FAVOR_OLD = 1;
 	/** Favour YOUNG transactions: a younger requester aborts an older lock holder; an older requester waits. */
 	static final int WOUND_WAIT_FAVOR_YOUNG = 2;
-	static final String[] STRATEGY_NAMES = {"none", "old", "young"};
+	/** Task 3: atomic lock acquisition. A writer takes all its locks with non-blocking tryAcquire BEFORE it modifies anything; if one
+	 * is not available it releases what it has, sleeps (see WaitStrategy) and retries. It never waits while holding a lock => no deadlock. */
+	static final int ATOMIC_LOCKS = 3;
+	static final String[] STRATEGY_NAMES = {"none", "old", "young", "atomic"};
+	/** true for the two timestamp based variants of Task 2 (they need owner marks and abort flags). */
+	static boolean timestampBased() {
+		return strategy == WOUND_WAIT_FAVOR_OLD || strategy == WOUND_WAIT_FAVOR_YOUNG;
+	}
 	/** Which strategy to use. Must be set before the writers/reader are started. */
 	static int strategy = NONE;
 	/** Does an aborted writer keep its timestamp when restarted? true = yes (default, both variants). See Writer.runWithDeadlockAvoidance(). */
@@ -74,12 +81,12 @@ public class LockingTable {
 	 */
 	AtomicInteger tasksFinished;
 	public static final int NOT_MODIFIED = -1;
-
+	
 	/** Shall we start the reader task?*/
 	boolean runReader = true;
 	/** Shall we start the writer task?*/
 	boolean runWriter = true;
-
+	
 	/******************* Begin Table and pseudo schema ********************/
 	/**
 	 * tableData[tid] gives me the tid'th tuple.
@@ -92,9 +99,9 @@ public class LockingTable {
 	static final int DATA_VALUE 	= 1;
 	/**  Attribute offset of MODIFIED_BY in tuple, i.e., use tuple[MODIFIED_BY]	 */
 	static final int MODIFIED_BY 	= 2;
-
+	
 	/******************* Begin SQL isolation levels ********************/
-
+	
 	/** Definition according to SQL standard: No Islation */
 	static final int READ_UN_COMMITED	= 0;
 	/** Definition according to SQL standard:  Nonrepeatable reads and phantom reads possible*/
@@ -107,9 +114,9 @@ public class LockingTable {
 	final int isolationLevel;
 	static final String[] LOCK_LEVEL_NAMES = {"READ_UN_COMMITED",  "READ_COMMITED" , "REPEATABLE_READ" , "SERIAL"};
 	//static final long ADDTIONAL_QUERY_COST = 1;//For Thread.sleep()
-
+	
 	/******************* Begin locking stuff ********************/
-
+	
 	/** Read/Write lock for each tuple. Use functions getReadLock(), getWriteLock, releaseReadLock, releaseWriteLock */
 	private final Semaphore rowLocks[];
 	/** Table lock for serial execution. */
@@ -130,10 +137,10 @@ public class LockingTable {
 		this.isolationLevel = isolation_level;
 		this.tasksFinished 	= new AtomicInteger(0);
 		this.myWriter 		= new Writer[numTasks];
-
+		
 		this.tableData 		= new double[numTuples][3];	//three attributes
 		this.rowLocks 		= new Semaphore[numTuples];	//one for each tuple
-		if(strategy != NONE) {
+		if(timestampBased()) {
 			this.writeOwner = new AtomicReferenceArray<Transaction>(numTuples);
 			this.readOwner  = new AtomicReferenceArray<Transaction>(numTuples);
 		}
@@ -141,22 +148,22 @@ public class LockingTable {
 		System.out.print("Creating DB ");
 		//insert data and prepare locks
 		for(int i=0;i<numTuples;i++){
-			this.tableData[i][DATA_ID] 		= i;							//set key
+			this.tableData[i][DATA_ID] 		= i;							//set key 
 			this.tableData[i][DATA_VALUE] 	= rand.nextDouble()*maxValue;	//some value
 			this.tableData[i][MODIFIED_BY] 	= NOT_MODIFIED;					//no one modified me
-
+			
 			//also create locking stuff
 			this.rowLocks[i] = new Semaphore(numTasks, true);//they all can read concurrently requiring one permit. A write, however, requires *all* permits.
 		}
 		System.out.println("[DONE]");
 	}
-
+	
 	void startWriters(ThreadPoolExecutor executor) {
 		//create them
 		for(int i=0;i<numTasks;i++) {
-			myWriter[i] = new Writer(i, this);
+			myWriter[i] = new Writer(i, this); 
 		}
-
+	
 		//start them
 		for(Writer task : myWriter) {
 			System.out.println("Starting "+task);
@@ -164,33 +171,33 @@ public class LockingTable {
 		}
 		executor.shutdown();
 	}
-
+	
 	/**
 	 * Call this to start the experiment.
 	 */
-	public void run() {
+	public void run() {		
 		if(runReader==false) {
 			System.out.println("Not running reader");
 		}
 		if(runWriter==false) {
 			System.out.println("Not running writers");
-		}
+		}		
 		//Execute tasks
-		ThreadPoolExecutor executor =
-				(ThreadPoolExecutor) Executors.newFixedThreadPool(numTasks);
-
+		ThreadPoolExecutor executor = 
+				  (ThreadPoolExecutor) Executors.newFixedThreadPool(numTasks);
+		
 		if(runReader) {
-			Reader r = new Reader(this);
+			Reader r = new Reader(this);   
 			executor.execute((Runnable) r);
 		}
-
+		
 		if(runWriter) {
 			startWriters(executor);
 		}
-
+		
 		double start, stop;
 		start = System.currentTimeMillis();
-
+		
 		//wait for the tasks to finish
 		while(!executor.isTerminated()) {
 			try {
@@ -202,7 +209,7 @@ public class LockingTable {
 		stop = System.currentTimeMillis();
 		System.out.println("[DONE] Task execution after roughly "+(stop-start)+" ms finished: "+tasksFinished+" of "+numTasks);
 	}
-
+	
 	public static void main(String[] args){
 		//Config the infrastructure
 		int isolation_level;
@@ -211,7 +218,7 @@ public class LockingTable {
 		//isolation_level = READ_COMMITED;
 		//isolation_level = READ_UN_COMMITED;
 		LockingTable.numTasks = 10;// On my machine 10 tasks is enough plenty of deadlocks for REPEATABLE_READ isolation level. XXX-set it before creating LockingTable
-
+		
 		//Create DB
 		LockingTable b = new LockingTable(isolation_level);
 
@@ -221,8 +228,8 @@ public class LockingTable {
 	}
 
 	/**
-	 * Only for reading. Do not modify the tuple.
-	 * It will be visible in the table without any isolation level guarantees.
+	 * Only for reading. Do not modify the tuple. 
+	 * It will be visible in the table without any isolation level guarantees. 
 	 * For writing to a tuple call update();
 	 * @param tid
 	 * @return
@@ -240,7 +247,7 @@ public class LockingTable {
 	 */
 	public double[] update(final int tid, final int task, final double new_value) {
 		double[] tuple = this.tableData[tid];
-		double[] beforeImage = new double[tuple.length];
+		double[] beforeImage = new double[tuple.length]; 
 		System.arraycopy(tuple, 0, beforeImage, 0, tuple.length);//copy tuple into beforeImage
 		tuple[MODIFIED_BY] = task;
 		tuple[DATA_VALUE]  = new_value;
@@ -251,10 +258,10 @@ public class LockingTable {
 		}
 		return beforeImage;
 	}
-
+	
 	/**
-	 * Call this in rollback to restore the old values of a tuple.
-	 * Note, we assume that you hold a write lock on this tuple, or no locking is required.
+	 * Call this in rollback to restore the old values of a tuple. 
+	 * Note, we assume that you hold a write lock on this tuple, or no locking is required. 
 	 * @param beforeImage
 	 * @param tid
 	 */
@@ -262,20 +269,20 @@ public class LockingTable {
 		double[] tuple = this.tableData[tid];
 		System.arraycopy(beforeImage, 0, tuple, 0, tuple.length);//copy beforeImage into tuple
 	}
-
+	
 	/**
 	 * Exclusively lock the table. Do not forget to release this lock. There is no check for row locks. So, do not mix the isolation levels.
 	 */
 	public void getTableLock() {
 		this.table_lock.acquireUninterruptibly();
 	}
-
+	
 	public void releaseTableLock() {
 		this.table_lock.release();
 	}
-
+	
 	/**
-	 * Get a non exclusive lock on this tuple. It uses one permit of the Semaphore.
+	 * Get a non exclusive lock on this tuple. It uses one permit of the Semaphore. 
 	 * The calling Thread notifies you every TIME_OUT seconds when it is still waiting.
 	 * @param tid
 	 */
@@ -290,7 +297,7 @@ public class LockingTable {
 			e.printStackTrace();
 		}
 	}
-
+	
 	/**
 	 * Get an exclusive lock, by using all permits.
 	 * The calling Thread notifies you every TIME_OUT seconds when it is still waiting.
@@ -306,7 +313,7 @@ public class LockingTable {
 			e.printStackTrace();
 		}
 	}
-
+	
 	/**
 	 * Release a non exclusive lock on this tuple.
 	 * @param tid
@@ -314,7 +321,7 @@ public class LockingTable {
 	public void releaseReadLock(final int tid){
 		this.rowLocks[tid].release();
 	}
-
+	
 	/**
 	 * Release an exclusive lock, by giving back all permits.
 	 * @param tid
@@ -322,8 +329,8 @@ public class LockingTable {
 	public void releaseWriteLock(final int tid){
 		this.rowLocks[tid].release(numTasks);
 	}
-
-	//You can play with these functions, but be careful.
+	
+	//You can play with these functions, but be careful. 
 	void upgrateReadToWriteLock(final int tid){
 		try {
 			Semaphore s = this.rowLocks[tid];
@@ -335,7 +342,7 @@ public class LockingTable {
 			e.printStackTrace();
 		}
 	}
-
+	
 	void downgrateWriteToReadLock(final int tid){
 		Semaphore s = this.rowLocks[tid];
 		if(s.availablePermits()!=0) {
@@ -437,6 +444,18 @@ public class LockingTable {
 		this.rowLocks[tid].acquireUninterruptibly();
 	}
 
+	/**
+	 * Task 3: try to get the exclusive lock of tuple tid without ever waiting. A semaphore tryAcquire(n) either gets all n permits
+	 * immediately or none of them. If it succeeds the lock is registered in t.myWriteLocks.
+	 */
+	public boolean tryGetWriteLock(final int tid, final Transaction t) {
+		if(this.rowLocks[tid].tryAcquire(numTasks)) {
+			t.writeLockGranted(tid);
+			return true;
+		}
+		return false;
+	}
+	
 	/** Release a write lock. The owner mark is cleared BEFORE the permits are returned. Otherwise it could erase the mark of the next owner. */
 	public void releaseWriteLockTS(final int tid) {
 		this.writeOwner.set(tid, null);

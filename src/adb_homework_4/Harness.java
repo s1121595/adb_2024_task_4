@@ -15,7 +15,8 @@ import java.util.concurrent.ThreadPoolExecutor;
  *   tasks    : LockingTable.numTasks (number of writers, also number of semaphore permits)
  *   pool     : size of the thread pool (default = tasks, exactly like LockingTable.run())
  *   stall    : seconds without a newly finished writer before the run is declared stalled
- *   strategy : Task 2 deadlock avoidance: none (starter code), old (favour old transactions), young (favour young transactions)
+ *   strategy : none (starter code), old / young (Task 2: favour old / young transactions), atomic (Task 3: atomic lock acquisition)
+ *   wait     : Task 3 wait strategy after a failed acquisition: fixed | random | exp (default) | linear;  wbase / wcap: base and cap in ms
  *   keepts   : does a restarted writer keep its timestamp? auto = true (a fresh timestamp livelocks "young", see Task2Test)
  *   tuples   : table size (default 5,000,000), seed: random seed (default 123456)
  *   check    : verify the final state (default true if strategy != none)
@@ -26,25 +27,29 @@ public class Harness {
 	static volatile boolean resultPrinted = false;
 
 	static synchronized void printResult(String status, int level, int tasks, int queries, boolean reader, int pool,
-	                                     double writersMs, double totalMs, int finished, Reader r, LockingTable table, String check) {
+			double writersMs, double totalMs, int finished, Reader r, LockingTable table, String check) {
 		if (resultPrinted) return;
 		resultPrinted = true;
 		int execs = (r == null) ? -1 : r.numExecutions;
 		int unc = (r == null) ? -1 : r.un_commited.size();
 		int nonrep = (r == null) ? -1 : r.non_repeatable.size();
 		int writerAborts = 0, maxRestarts = 0;
+		double sleptMs = 0;
 		if (table != null) {
 			for (Writer w : table.myWriter) {
 				if (w == null) continue;
 				writerAborts += w.restarts;
 				maxRestarts = Math.max(maxRestarts, w.restarts);
+				sleptMs += w.sleptNanos / 1e6;
 			}
 		}
+		boolean atomic = LockingTable.strategy == LockingTable.ATOMIC_LOCKS;
 		int readerAborts = (r == null) ? 0 : r.aborts;
 		System.out.println("RESULT," + status + "," + level + "," + tasks + "," + queries + "," + reader + "," + pool + ","
 				+ String.format("%.0f", writersMs) + "," + String.format("%.0f", totalMs) + "," + finished + "," + execs + ","
 				+ unc + "," + nonrep + "," + LockingTable.STRATEGY_NAMES[LockingTable.strategy] + "," + writerAborts + ","
-				+ maxRestarts + "," + readerAborts + "," + check);
+				+ maxRestarts + "," + readerAborts + "," + check
+				+ "," + (atomic ? WaitStrategy.NAMES[WaitStrategy.kind] : "-") + "," + String.format("%.0f", sleptMs));
 		System.out.flush();
 	}
 
@@ -102,33 +107,39 @@ public class Harness {
 	public static void main(String[] args) throws Exception {
 		int level = LockingTable.REPEATABLE_READ, tasks = 10, queries = 100, pool = -1, stallSec = 15;
 		boolean reader = true;
-		String strategy = "none", keepts = "auto", checkArg = "auto";
+		String strategy = "none", keepts = "auto", checkArg = "auto", waitName = "exp";
+		double wbase = -1, wcap = -1;
 		for (String a : args) {
 			String[] kv = a.split("=");
 			switch (kv[0]) {
-				case "level": level = Integer.parseInt(kv[1]); break;
-				case "tasks": tasks = Integer.parseInt(kv[1]); break;
-				case "queries": queries = Integer.parseInt(kv[1]); break;
-				case "reader": reader = Boolean.parseBoolean(kv[1]); break;
-				case "pool": pool = Integer.parseInt(kv[1]); break;
-				case "stall": stallSec = Integer.parseInt(kv[1]); break;
-				case "strategy": strategy = kv[1]; break;
-				case "keepts": keepts = kv[1]; break;
-				case "poll": LockingTable.POLL_MS = Long.parseLong(kv[1]); break;
-				case "backoff": LockingTable.restartBackoffMaxMs = Integer.parseInt(kv[1]); break;
-				case "tuples": LockingTable.defaultNumTuples = Integer.parseInt(kv[1]); break;
-				case "seed": LockingTable.seed = Long.parseLong(kv[1]); break;
-				case "check": checkArg = kv[1]; break;
-				default: throw new IllegalArgumentException("unknown arg " + a);
+			case "level": level = Integer.parseInt(kv[1]); break;
+			case "tasks": tasks = Integer.parseInt(kv[1]); break;
+			case "queries": queries = Integer.parseInt(kv[1]); break;
+			case "reader": reader = Boolean.parseBoolean(kv[1]); break;
+			case "pool": pool = Integer.parseInt(kv[1]); break;
+			case "stall": stallSec = Integer.parseInt(kv[1]); break;
+			case "strategy": strategy = kv[1]; break;
+			case "keepts": keepts = kv[1]; break;
+			case "poll": LockingTable.POLL_MS = Long.parseLong(kv[1]); break;
+			case "backoff": LockingTable.restartBackoffMaxMs = Integer.parseInt(kv[1]); break;
+			case "tuples": LockingTable.defaultNumTuples = Integer.parseInt(kv[1]); break;
+			case "seed": LockingTable.seed = Long.parseLong(kv[1]); break;
+			case "check": checkArg = kv[1]; break;
+			case "wait": waitName = kv[1]; break;
+			case "wbase": wbase = Double.parseDouble(kv[1]); break;
+			case "wcap": wcap = Double.parseDouble(kv[1]); break;
+			default: throw new IllegalArgumentException("unknown arg " + a);
 			}
 		}
 		if (pool < 0) pool = tasks; // same as LockingTable.run()
 		switch (strategy) {
-			case "none": LockingTable.strategy = LockingTable.NONE; break;
-			case "old": LockingTable.strategy = LockingTable.WOUND_WAIT_FAVOR_OLD; break;
-			case "young": LockingTable.strategy = LockingTable.WOUND_WAIT_FAVOR_YOUNG; break;
-			default: throw new IllegalArgumentException("strategy must be none, old or young");
+		case "none": LockingTable.strategy = LockingTable.NONE; break;
+		case "old": LockingTable.strategy = LockingTable.WOUND_WAIT_FAVOR_OLD; break;
+		case "young": LockingTable.strategy = LockingTable.WOUND_WAIT_FAVOR_YOUNG; break;
+		case "atomic": LockingTable.strategy = LockingTable.ATOMIC_LOCKS; break;
+		default: throw new IllegalArgumentException("strategy must be none, old, young or atomic");
 		}
+		WaitStrategy.select(waitName, wbase, wcap);
 		LockingTable.keepTimestampOnRestart = keepts.equals("auto") ? true : Boolean.parseBoolean(keepts);
 		final boolean doCheck = checkArg.equals("auto") ? (LockingTable.strategy != LockingTable.NONE) : Boolean.parseBoolean(checkArg);
 
